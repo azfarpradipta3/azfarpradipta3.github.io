@@ -1,6 +1,138 @@
-<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pencarian Kisi-Kisi FT</title><style>body{font-family:system-ui;margin:0;background:#0b2c4a;color:#222}header{padding:20px;color:#fff}main{max-width:900px;margin:auto;padding:16px}input,select{width:100%;padding:12px;margin:6px 0;border-radius:8px;border:0;font-size:16px}.card{background:#fff;border-radius:10px;padding:14px;margin:10px 0}.a{color:#087f3f;font-weight:700}.m{color:#666;font-size:13px}</style></head><body><header><h1>Pencarian Kisi-Kisi FT</h1><p id="info">Memuat data…</p></header><main><input id="q" placeholder="Cari soal atau jawaban…"><select id="modul"><option value="">Semua modul</option></select><div id="hasil"></div></main><script>
-let data=[];
-async function load(){const r=await fetch('data.json.gz');const s=r.body.pipeThrough(new DecompressionStream('gzip'));data=await new Response(s).json();document.getElementById('info').textContent=data.length.toLocaleString('id-ID')+' soal-jawaban';const mods=[...new Set(data.map(x=>x.modul))].sort();for(const m of mods){let o=document.createElement('option');o.value=o.textContent=m;modul.append(o)}render()}
-function render(){const q=document.getElementById('q').value.toLowerCase(),m=modul.value;let out=data.filter(x=>(!m||x.modul===m)&&(!q||(x.q+' '+x.a).toLowerCase().includes(q))).slice(0,100);hasil.innerHTML=out.map(x=>`<div class="card"><div class="m">${x.modul}</div><p>${x.q}</p><p class="a">Jawaban: ${x.a}</p></div>`).join('')||'<div class="card">Tidak ditemukan.</div>'}
-q.oninput=render;modul.onchange=render;load();
-</script></body></html>
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pencarian Kisi-Kisi FT</title>
+<style>
+body{font-family:system-ui;margin:0;background:#0b2c4a;color:#222}
+header{padding:20px;color:#fff}
+main{max-width:900px;margin:auto;padding:16px}
+input,select{width:100%;padding:12px;margin:6px 0;border-radius:8px;border:0;font-size:16px;box-sizing:border-box}
+.card{background:#fff;border-radius:10px;padding:14px;margin:10px 0}
+.a{color:#087f3f;font-weight:700}
+.m{color:#666;font-size:13px}
+#info{margin:4px 0 0}
+</style>
+</head>
+<body>
+<header>
+<h1>Pencarian Kisi-Kisi FT</h1>
+<p id="info">Memuat daftar modul…</p>
+</header>
+<main>
+<input id="q" type="search" placeholder="Cari soal atau jawaban… (min. 2 huruf)" autocomplete="off">
+<select id="modul"><option value="">Semua modul</option></select>
+<div id="hasil"><div class="card">Ketik kata kunci untuk mencari, atau pilih modul untuk melihat isinya. Data dimuat seperlunya saja, jadi halaman langsung bisa dipakai.</div></div>
+</main>
+<script>
+const MAX = 50;
+const qEl = document.getElementById('q');
+const modulEl = document.getElementById('modul');
+const hasilEl = document.getElementById('hasil');
+const infoEl = document.getElementById('info');
+let manifest = null;
+let searchSeq = 0;
+const cache = new Map(); // file -> Promise<[[q,a,lower],...]>
+
+function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+async function loadManifest(){
+  const r = await fetch('manifest.json');
+  manifest = await r.json();
+  const opts = manifest.modules
+    .map((m,i)=>({m,i}))
+    .sort((x,y)=>x.m.name.localeCompare(y.m.name,'id'));
+  for(const {m,i} of opts){
+    const o = document.createElement('option');
+    o.value = i;
+    o.textContent = m.name + ' (' + m.n.toLocaleString('id-ID') + ')';
+    modulEl.append(o);
+  }
+  infoEl.textContent = manifest.total.toLocaleString('id-ID') + ' soal-jawaban, ' + manifest.modules.length + ' modul';
+}
+
+function loadFile(file){
+  if(!cache.has(file)){
+    cache.set(file, (async()=>{
+      const r = await fetch('data/' + file);
+      if(!r.ok) throw new Error(file + ' HTTP ' + r.status);
+      const text = await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text();
+      const rows = [];
+      let prev = '';
+      for(const line of text.split('\n')){
+        if(!line) continue;
+        const t1 = line.indexOf('\t');
+        const t2 = line.indexOf('\t', t1+1);
+        const k = +line.slice(0,t1);
+        const q = prev.slice(0,k) + line.slice(t1+1,t2);
+        const a = line.slice(t2+1);
+        prev = q;
+        rows.push([q, a, (q + ' ' + a).toLowerCase()]);
+      }
+      return rows;
+    })());
+  }
+  return cache.get(file);
+}
+
+async function search(){
+  const seq = ++searchSeq;
+  if(!manifest) return;
+  const terms = qEl.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const query = terms.join(' ');
+  const modIdx = modulEl.value === '' ? null : +modulEl.value;
+  if(query.length < 2 && modIdx === null){
+    hasilEl.innerHTML = '<div class="card">Ketik kata kunci untuk mencari, atau pilih modul untuk melihat isinya.</div>';
+    return;
+  }
+  const mods = modIdx === null ? manifest.modules : [manifest.modules[modIdx]];
+  const jobs = [];
+  for(const m of mods) for(const f of m.files) jobs.push({mod:m.name, file:f.f, n:f.n});
+  // Mulai unduh semua shard yang dibutuhkan; browser membatasi koneksi paralelnya sendiri.
+  const promises = jobs.map(j=>loadFile(j.file));
+  let found = 0, scanned = 0;
+  const shown = [];
+  const render = (done)=>{
+    if(seq !== searchSeq) return;
+    let html = shown.map(x =>
+      '<div class="card"><div class="m">' + esc(x.mod) + '</div><p>' + esc(x.q) +
+      '</p><p class="a">Jawaban: ' + esc(x.a) + '</p></div>').join('');
+    if(!html) html = '<div class="card">' + (done ? 'Tidak ditemukan.' : 'Mencari…') + '</div>';
+    hasilEl.innerHTML = html;
+    infoEl.textContent = manifest.total.toLocaleString('id-ID') + ' soal-jawaban • ' +
+      (done
+        ? found.toLocaleString('id-ID') + ' hasil' + (found > MAX ? ', ditampilkan ' + MAX + ' pertama' : '')
+        : 'mencari… ' + scanned.toLocaleString('id-ID') + ' soal diperiksa, ' + found.toLocaleString('id-ID') + ' hasil sejauh ini');
+  };
+  render(false);
+  try{
+    for(let i=0;i<jobs.length;i++){
+      const rows = await promises[i];
+      if(seq !== searchSeq) return;
+      for(const row of rows){
+        scanned++;
+        if(terms.every(t=>row[2].includes(t))){
+          found++;
+          if(shown.length < MAX) shown.push({mod:jobs[i].mod, q:row[0], a:row[1]});
+        }
+      }
+      render(false);
+      // Beri kesempatan browser menggambar hasil sementara.
+      await new Promise(r=>setTimeout(r,0));
+      if(seq !== searchSeq) return;
+    }
+  }catch(e){
+    if(seq === searchSeq) hasilEl.innerHTML = '<div class="card">Gagal memuat data: ' + esc(e.message) + '</div>';
+    return;
+  }
+  render(true);
+}
+
+let timer = null;
+qEl.addEventListener('input', ()=>{ clearTimeout(timer); timer = setTimeout(search, 300); });
+modulEl.addEventListener('change', search);
+loadManifest().catch(e=>{ infoEl.textContent = 'Gagal memuat daftar modul: ' + e.message; });
+</script>
+</body>
+</html>
